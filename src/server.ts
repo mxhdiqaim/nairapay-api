@@ -56,7 +56,7 @@ app.get("/", (_req, res) => {
 });
 
 // Routes
-app.use(routes);
+app.use("/api", routes);
 
 app.use(express.static(path.join(__dirname, "public")));
 
