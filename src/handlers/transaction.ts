@@ -33,6 +33,7 @@ export const transactionHandler = async (req: Request, res: Response) => {
         }
 
         const transactionIntents = await openfort.transactionIntents.list({
+            player: [playerId],
             account: [accountAddress],
             order: "desc",
         });
