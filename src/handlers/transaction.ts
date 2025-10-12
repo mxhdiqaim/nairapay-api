@@ -24,7 +24,7 @@ export const transactionHandler = async (req: Request, res: Response) => {
         }
 
         const account = await openfort.accounts.get({ id: accountId });
-        const accountAddress = account.address; // This is the '0x...' address
+        const accountAddress = account.address;
 
         if (!accountAddress) {
             return res.status(StatusCodeEnum.NOT_FOUND).json({
@@ -38,7 +38,6 @@ export const transactionHandler = async (req: Request, res: Response) => {
             order: "desc",
         });
 
-        // The SDK returns a structured response, which we can forward
         res.status(StatusCodeEnum.OK).json(transactionIntents.data);
     } catch (error: any) {
         console.error(
@@ -46,7 +45,6 @@ export const transactionHandler = async (req: Request, res: Response) => {
             error,
         );
 
-        // Handle and forward specific errors
         if (error?.response?.data) {
             return res.status(error.response.status).json(error.response.data);
         }
