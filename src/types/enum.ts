@@ -9,4 +9,5 @@ export enum StatusCodeEnum {
     CONFLICT = 409,
     INTERNAL_SERVER_ERROR = 500,
     UNPROCESSABLE_ENTITY = 422,
+    BAD_GATEWAY=502,
 }

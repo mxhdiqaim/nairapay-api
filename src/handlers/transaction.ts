@@ -1,21 +1,35 @@
-import { Router, Request, Response } from "express";
+import { Request, Response } from "express";
 import { StatusCodeEnum } from "../types/enum";
 import openfort from "../config/openfort-client";
 import axios from "axios";
-import {getEnvVariable} from "../utils";
+import { getEnvVariable } from "../utils";
+import { isAddress, getAddress } from "viem";
 
-const router = Router();
-
-const STABLECOIN_ADDRESS = getEnvVariable("STABLECOIN_ADDRESS");
+const STABLECOIN_ADDRESS_RAW = getEnvVariable("STABLECOIN_ADDRESS");
 const POLYGONSCAN_API_KEY = getEnvVariable("POLYGONSCAN_API_KEY");
-const POLYGONSCAN_BASE_URL = getEnvVariable("POLYGONSCAN_BASE_URL")
+const POLYGONSCAN_BASE_URL = getEnvVariable("POLYGONSCAN_BASE_URL") || "https://api.polygonscan.com/api";
+
+// Validate and checksum stablecoin address early
+let STABLECOIN_ADDRESS: string;
+try {
+    if (!STABLECOIN_ADDRESS_RAW || !isAddress(STABLECOIN_ADDRESS_RAW)) {
+        throw new Error("Invalid STABLECOIN_ADDRESS");
+    }
+    STABLECOIN_ADDRESS = getAddress(STABLECOIN_ADDRESS_RAW); // Checksum it
+} catch (err) {
+    console.error("Invalid STABLECOIN_ADDRESS env var:", STABLECOIN_ADDRESS_RAW);
+}
+
 export const transactionHandler = async (req: Request, res: Response) => {
     const { playerId } = req.params;
 
     if (!playerId) {
-        return res
-            .status(StatusCodeEnum.BAD_REQUEST)
-            .json({ error: "Wallet playerId is required." });
+        return res.status(StatusCodeEnum.BAD_REQUEST).json({ error: "Wallet playerId is required." });
+    }
+
+    if (!STABLECOIN_ADDRESS || !POLYGONSCAN_API_KEY) {
+        console.error("Missing env vars:", { STABLECOIN_ADDRESS: !!STABLECOIN_ADDRESS, POLYGONSCAN_API_KEY: !!POLYGONSCAN_API_KEY });
+        return res.status(StatusCodeEnum.INTERNAL_SERVER_ERROR).json({ error: "Server configuration error." });
     }
 
     try {
@@ -23,72 +37,77 @@ export const transactionHandler = async (req: Request, res: Response) => {
         const accountId = player.accounts?.[0]?.id;
 
         if (!accountId) {
-            return res
-                .status(StatusCodeEnum.NOT_FOUND)
-                .json({ error: "No linked account found for this player." });
+            return res.status(StatusCodeEnum.NOT_FOUND).json({ error: "No linked account found for this player." });
         }
 
         const account = await openfort.accounts.get({ id: accountId });
-        const accountAddress = account.address;
+        let accountAddress = account.address;
 
-        if (!accountAddress) {
-            return res.status(StatusCodeEnum.NOT_FOUND).json({
-                error: "Could not retrieve wallet address for the account.",
-            });
+        if (!accountAddress || !isAddress(accountAddress)) {
+            return res.status(StatusCodeEnum.NOT_FOUND).json({ error: "Invalid wallet address for the account." });
         }
+        accountAddress = getAddress(accountAddress); // Checksum
 
-        // // Optional: Fetch Openfort intents (outgoing only)
-        // const transactionIntents = await openfort.transactionIntents.list({
-        //     player: [playerId],
-        //     account: [accountAddress],
-        //     order: "desc",
-        // });
+        // console.log("Fetching tx history for address:", accountAddress);
+        // console.log("Query params: contract=", STABLECOIN_ADDRESS, "apiKey=Set");
 
-        // Fetch the full ERC20 transfer history from Polygonscan (incoming and outgoing)
+        // Build full URL for debug (log and test in browser/curl)
+        const queryParams = new URLSearchParams({
+            module: "account",
+            action: "tokentx",
+            contractaddress: STABLECOIN_ADDRESS,
+            address: accountAddress,
+            page: "1",
+            offset: "100",
+            startblock: "0",
+            endblock: "999999999",
+            sort: "desc",
+            apikey: POLYGONSCAN_API_KEY,
+        });
+        // const fullUrl = `${POLYGONSCAN_BASE_URL}?${queryParams.toString()}`;
+        // console.log("Full Polygonscan URL (test in browser):", fullUrl);
+
         const polygonscanResponse = await axios.get(POLYGONSCAN_BASE_URL, {
-            params: {
-                module: "account",
-                action: "tokentx",
-                contractaddress: STABLECOIN_ADDRESS,
-                address: accountAddress,
-                page: 1, // Pagination: start at page 1
-                offset: 100, // Max results per page (adjust as needed, up to 10k)
-                startblock: 0,
-                endblock: 999999999,
-                sort: "desc",
-                apikey: POLYGONSCAN_API_KEY,
-            },
+            params: queryParams,
         });
 
-        if (polygonscanResponse.data.status !== "1") {
-            throw new Error(polygonscanResponse.data.message || "Polygonscan API error");
+        // console.log("Polygonscan raw response:", polygonscanResponse.data);
+
+        const apiData = polygonscanResponse.data;
+
+        if (apiData.status !== "1" && apiData.status !== 1) {
+            const errMsg = apiData.result || apiData.message || "Unknown API error";
+            if (errMsg === "No transactions found" || errMsg.includes("No transactions")) {
+                return res.status(StatusCodeEnum.OK).json([]);
+            }
+            if (errMsg === "Exception" || errMsg.includes("Invalid")) {
+                console.warn("Polygonscan exception likely due to invalid contract/address; returning empty.");
+                return res.status(StatusCodeEnum.OK).json([]); // Graceful: treat as no data
+            }
+            throw new Error(errMsg);
         }
 
-        const transactions = polygonscanResponse.data.result.map((tx: any) => ({
+        const transactions = (apiData.result || []).map((tx: any) => ({
             hash: tx.hash,
             from: tx.from,
             to: tx.to,
-            value: tx.value, // In wei; divide by 10^decimals (6 for USDC-like)
-            timestamp: new Date(parseInt(tx.timeStamp) * 1000).toISOString(),
+            value: tx.value,
+            timestamp: new Date(parseInt(tx.timeStamp || tx.timestamp) * 1000).toISOString(),
             direction: tx.to.toLowerCase() === accountAddress.toLowerCase() ? "incoming" : "outgoing",
-            // Add more fields as needed, e.g., gasUsed: tx.gasUsed
+            gasUsed: tx.gasUsed,
         }));
 
-        // Optional: Merge with transactionIntents.data if you want to combine datasets
-        // For example, filter uniques by hash and add Openfort-specific metadata
-
-        res.status(StatusCodeEnum.OK).json(transactions); // Or transactionIntents.data if preferring intents only
+        res.status(StatusCodeEnum.OK).json(transactions);
     } catch (error: any) {
-        console.error("Error fetching transaction history:", error);
+        console.error("Error fetching transaction history:", error.message || error);
 
         if (error?.response?.data) {
-            return res.status(error.response.status).json(error.response.data);
+            console.error("Polygonscan error details:", error.response.data);
+            return res.status(StatusCodeEnum.BAD_GATEWAY).json({
+                error: error.response.data.message || "External API error (check contract/address)"
+            });
         }
 
-        res.status(StatusCodeEnum.INTERNAL_SERVER_ERROR).json({
-            error: "Failed to fetch transaction history.",
-        });
+        res.status(StatusCodeEnum.INTERNAL_SERVER_ERROR).json({ error: "Failed to fetch transaction history." });
     }
 };
-
-export default router;
